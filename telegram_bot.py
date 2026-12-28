@@ -48,7 +48,7 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 ERC20_TRANSFER_TOPIC = w3.keccak(text="Transfer(address,address,uint256)").hex()
 
-# --- DUMMY WEB SERVER ---
+# --- DUMMY WEB SERVER (Render Web Service) ---
 class KeepAliveHandler(BaseHTTPRequestHandler):
     def _respond(self, code=200, body=b"ATIS Telegram Bot is running"):
         self.send_response(code)
@@ -115,7 +115,6 @@ def scan_recent_transfers(blocks_back=100):
     return results
 
 async def create_account_immediately(telegram_id, email):
-    """Create account right away with 2-day trial."""
     temp_password = generate_password()
     try:
         auth_resp = sb.auth.admin.create_user({
@@ -192,7 +191,6 @@ async def cmd_status(message: Message):
 
 @dp.message(Command("pay"))
 async def cmd_pay(message: Message):
-    """Pay $120 activation bill."""
     tid = message.from_user.id
     res = sb.table("telegram_users").select("*").eq("telegram_id", tid).execute()
     if not res.data or not res.data[0].get("email"):
@@ -213,7 +211,6 @@ async def cmd_pay(message: Message):
 
 @dp.message(Command("renew"))
 async def cmd_renew(message: Message):
-    """Pay $3 monthly subscription."""
     tid = message.from_user.id
     res = sb.table("telegram_users").select("*").eq("telegram_id", tid).execute()
     if not res.data or not res.data[0].get("email"):
@@ -354,10 +351,7 @@ async def monitor_payments():
                                 user_id = user_row["user_id"]
                                 current = user_row.get("subscription_expires_at")
                                 base = datetime.fromisoformat(str(current).replace("Z", "+00:00")) if current else datetime.now(timezone.utc)
-                                if plan == "activation":
-                                    new_exp = (base + timedelta(days=MONTHLY_DAYS)).isoformat()
-                                else:
-                                    new_exp = (base + timedelta(days=MONTHLY_DAYS)).isoformat()
+                                new_exp = (base + timedelta(days=MONTHLY_DAYS)).isoformat()
                                 sb.table("user_settings").update({
                                     "subscription_expires_at": new_exp
                                 }).eq("user_id", user_id).execute()
@@ -375,15 +369,46 @@ async def monitor_payments():
             print(f"Monitor error: {e}", flush=True)
             await asyncio.sleep(15)
 
+# --- REMINDERS ---
+async def remind_expiring():
+    print("Starting expiry reminder loop...", flush=True)
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            soon = now + timedelta(hours=12)
+            res = sb.table("user_settings").select("*").execute()
+            for u in (res.data or []):
+                exp = u.get("subscription_expires_at")
+                tg = u.get("telegram_id")
+                if exp and tg:
+                    exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+                    if now < exp_dt <= soon:
+                        await bot.send_message(
+                            tg,
+                            "⏰ Your ATIS trial/subscription expires in less than 12 hours.\n"
+                            "Use /pay for the $120 activation bill or /renew for the $3 monthly subscription to avoid suspension."
+                        )
+                    elif exp_dt < now:
+                        await bot.send_message(
+                            tg,
+                            "⛔ Your ATIS trading is suspended (subscription expired).\n"
+                            "Use /pay or /renew to reactivate your account."
+                        )
+            await asyncio.sleep(3600)
+        except Exception as e:
+            print(f"Reminder error: {e}", flush=True)
+            await asyncio.sleep(300)
+
 # --- BACKGROUND BOT ---
 def run_bot_background():
     async def runner():
         asyncio.create_task(monitor_payments())
+        asyncio.create_task(remind_expiring())
         await dp.start_polling(bot)
     asyncio.run(runner())
 
 if __name__ == "__main__":
-    print("=== STARTING ATIS TELEGRAM BOT (IMMEDIATE TRIAL, POST-BILL) ===", flush=True)
+    print("=== STARTING ATIS TELEGRAM BOT (IMMEDIATE TRIAL + REMINDERS) ===", flush=True)
     threading.Thread(target=run_bot_background, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     server = ThreadingHTTPServer(("0.0.0.0", port), KeepAliveHandler)
